@@ -1,0 +1,75 @@
+{
+    "name": "dsh-destroyer",
+    "version": "1.6.49",
+    "description": "Windows session manager for DeepSeek Harness: real recycle-bin workspace, cross-workspace moves, verified backups, broken-image repair, and reversible turn ignoring.",
+    "type": "module",
+    "main": "./index.js",
+    "exports": {
+        ".": "./index.js",
+        "./client": "./client.js",
+        "./cordis.patch.yml": "./cordis.patch.yml",
+        "./package.json": "./package.json",
+        "./locale/*.json": "./locale/*.json",
+        "./icon": "./icon.svg"
+    },
+    "files": [
+        "index.js",
+        "client.js",
+        "backup-lock.js",
+        "session-folders.js",
+        "folder.js",
+        "ignored-turns.js",
+        "purge-lifecycle.js",
+        "purge-journal.js",
+        "purge-workspace.js",
+        "restore.mjs",
+        "cordis.patch.yml",
+        "locale/*.json",
+        "README.md",
+        "README.en.md",
+        "USER-GUIDE.md",
+        "screenshots.json",
+        "01.png",
+        "02.png",
+        "03.png",
+        "LICENSE",
+        "icon.svg",
+        "ignore-icon.png",
+        "restore-icon.png"
+    ],
+    "keywords": [
+        "dsh",
+        "dsh-plugin",
+        "dsh-bundle",
+        "deepseek-harness",
+        "session",
+        "recycle-bin",
+        "trash",
+        "delete"
+    ],
+    "license": "MIT",
+    "os": [
+        "win32"
+    ],
+    "engines": {
+        "dsh": ">=0.2.2-rc.2 <0.4.0-0",
+        "node": ">=22.15.0"
+    },
+    "author": "zrrrrrrr77",
+    "homepage": "https://github.com/zrrrrrrr77/dsh-destroyer#readme",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/zrrrrrrr77/dsh-destroyer.git"
+    },
+    "bugs": {
+        "url": "https://github.com/zrrrrrrr77/dsh-destroyer/issues"
+    },
+    "dsh": {
+        "bundle": {
+            "patch": "./cordis.patch.yml"
+        },
+        "client": {
+            "platform": "web"
+        }
+    }
+}
