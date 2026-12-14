@@ -35,11 +35,16 @@ This one moves the session into a workspace folder you can see, restore from, an
 
 ![Recycle bin and image repair](03.png)
 
+### v1.6.50 trim excess white margin from hero image 01
+
+- **Hero crop**: `01.png` is cropped from 1714×1766 to 1416×1052. The actual content bounds are (145,385–1513,1389), with 24px of white padding kept on every side. Screenshots and illustration are not scaled, repainted, or otherwise changed; `02.png`, `03.png`, and icons are untouched.
+- **Tests**: runtime code is unchanged; the current 14 runnable `tests/test-*.mjs` scripts all pass, and 10 runtime modules pass syntax checks. This release changes only the hero image and matching documentation.
+
 ### v1.6.49 delete guard aligned with live Session list, modal overflow protection
 
 - **Delete-guard gap closed**: on top of the v1.6.48 filtering of stale raw memberships, archived, subagent, and side sessions, the guard now calls `sessionController.list()` to read the same summary list used by the client. Blank sessions (no turn yet) and sessions missing from the Session list no longer block deletion. If the service is unavailable or the read fails, it falls back to the v1.6.48 check and keeps blocking.
 - **Modal overflow protection**: the move dialog's `Modal` content now has a `max-height:calc(100vh - 200px)` and vertical scroll, so the list and footer buttons stay reachable in short windows. Seven per page, paging, and the selected-destination display are unchanged.
-- **Tests**: `tests/test-workspace-delete-guard.mjs` now covers blank and missing-summary sessions; the current 14 runnable `tests/test-*.mjs` scripts all pass, and 10 runtime modules pass syntax checks.
+- **Tests**: `tests/test-workspace-delete-guard.mjs` now covers blank and missing-summary sessions; v1.6.49 shipped 14 runnable `tests/test-*.mjs` scripts, all passing, with syntax checks for 10 runtime modules.
 
 ### v1.6.48 workspace-delete false-positive fix, seven workspaces per page
 
@@ -406,7 +411,7 @@ Uninstall: `dsh plugin --profile <profile> remove dsh-destroyer`, restart DSH.
 - Compatibility target: **DSH 0.3.0-rc.2, Windows 10/11, DSH's bundled Node 24**. The application was restarted on
   rc.2; the runtime reports 0.3.0-rc.2 and all four session-menu entries, the ignore button, and the
   confirmation/health overlay slots are active. The v1.6.49 Session-list alignment for the delete guard, modal overflow protection, and earlier
-  client localization and plugin metadata require a full DSH restart and page refresh before final visual acceptance. DSH 0.2.2-rc.2 and later are the historical
+  client localization and plugin metadata require a full DSH restart and page refresh before final visual acceptance. v1.6.50 only crops hero image 01 and changes no runtime code. DSH 0.2.2-rc.2 and later are the historical
   compatibility line; this release did not re-run a real-UI acceptance on every older version.
 - Manifest: `engines.dsh >=0.2.2-rc.2 <0.4.0-0`, `engines.node >=22.15.0`, `os: win32`. The lower bound is
   `0.2.2-rc.2` because DSH WebServer starts requiring route authentication there and this plugin never disables it.
