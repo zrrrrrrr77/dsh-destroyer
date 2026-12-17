@@ -21,7 +21,7 @@ import { homedir } from "node:os";
 import { randomUUID, createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { copyFile, cp, link, readdir, readFile, rm, stat, statfs, unlink, mkdir, writeFile, rename, realpath } from "node:fs/promises";
+import { chmod, copyFile, cp, link, readdir, readFile, rm, stat, statfs, unlink, mkdir, writeFile, rename, realpath } from "node:fs/promises";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { applyFolder } from "./folder.js";
@@ -608,10 +608,17 @@ export const __test = {
 	installWorkspaceDeleteGuard,
 	disposeHostPatchCleanups,
 	forceWorkspaceMembership,
+	detachFromOtherWorkspaces,
+	rememberDeferredWorkspace,
+	forgetDeferredWorkspace,
+	installDeferredMembershipIndexGuard,
+	deferredWorkspacePaths: () => new Map(deferredWorkspacePaths),
 	adoptOrphanedTrash,
 	repairOrphanedTrash,
 	attachBackToOriginalWorkspace,
 	restoreSession,
+	placeSessionFirstInWorkspace,
+	placeSessionFirstInWorkspaceById,
 	moveDirectoryWithFallback,
 	recoverInterruptedMoves,
 	beginSessionMoveTransaction,
@@ -646,6 +653,9 @@ export const __test = {
 	isAllowedOperationBackup,
 	strictDirectorySize,
 	dirSizeOf,
+	mirrorTree,
+	mirrorFilesOnly,
+	hardlinkIdenticalBackupFiles,
 	listBackups,
 	pruneBackups,
 	backupKeepCopies,
@@ -2008,6 +2018,13 @@ async function reconcileTrashMembershipAtStartup(ctx, logger) {
 	const memoryResults = new Map();
 	for (const [sessionId, decision] of decisions) {
 		if (decision === null) continue;
+		// 启动自愈会为「文件还在原目录、账本已进回收站」的活跃会话走 force 兜底；
+		// 但没有文件搬移的回滚/完成动作，必须在首次 reindex 前就登记延迟归属，
+		// 否则宿主随后重建 header 索引会把刚挂上的成员再次剪掉，掉进「未分组」。
+		if (decision.needsTrashRelocation) {
+			const targetPath = tables[decision.keepId]?.path;
+			if (typeof targetPath === "string" && targetPath !== "") rememberDeferredWorkspace(sessionId, targetPath);
+		}
 		const memory = await syncReconciledMembershipInMemory(ctx, decision.entry, decision.keepId, tables[decision.keepId]?.path, logger);
 		memoryResults.set(sessionId, memory);
 		if (decision.needsTrashRelocation || !memory.ok) {
@@ -2939,6 +2956,64 @@ async function pinTrashWorkspaceLast(ctx, workspaceId, logger) {
 }
 
 /**
+ * 活跃会话只改了工作区账本、文件还留在旧工作区时，宿主仍可能按旧 header
+ * 重建 sessionPaths。这里记住这段「账本领先文件」的临时归属，重建后补回，
+ * 避免下一次工作区刷新拿旧索引把会话从工作区里剪掉。
+ */
+const deferredWorkspacePaths = new Map();
+
+function rememberDeferredWorkspace(sessionId, workspacePath) {
+	if (typeof sessionId !== "string" || sessionId === "") return;
+	if (typeof workspacePath !== "string" || workspacePath === "") return;
+	deferredWorkspacePaths.set(sessionId, workspacePath);
+}
+
+function forgetDeferredWorkspace(sessionId) {
+	deferredWorkspacePaths.delete(sessionId);
+}
+
+function reapplyDeferredWorkspacePaths(registry) {
+	const sessionPaths = registry?.sessionPaths;
+	if (!(sessionPaths instanceof Map)) return;
+	for (const [sessionId, workspacePath] of deferredWorkspacePaths) {
+		sessionPaths.set(sessionId, workspacePath);
+		registry.missingSessionPaths?.delete?.(sessionId);
+		registry.invalidSessionPaths?.delete?.(sessionId);
+	}
+}
+
+/**
+ * DSH 的 WorkspaceEntity.mutate 会用 sessionPaths 过滤成员。宿主重新索引
+ * header 后，活跃延迟搬移会话的临时路径会丢；在索引方法返回前补回，
+ * 让其它工作区操作不会把它们剪进「未分组」。
+ */
+function installDeferredMembershipIndexGuard(ctx, logger) {
+	if (hostDisposed) return false;
+	try {
+		const registry = cordisTarget(ctx.get?.("workspaceRegistry"));
+		if (registry === undefined || registry === null || typeof registry.indexHeaders !== "function") return false;
+		if (registry.__destroyerDeferredIndexGuard === true) return true;
+		const original = registry.indexHeaders;
+		const wrapped = async function indexHeadersWithDeferredMembership(headers, ...args) {
+			const result = await original.call(this, headers, ...args);
+			reapplyDeferredWorkspacePaths(registry);
+			return result;
+		};
+		registry.indexHeaders = wrapped;
+		registry.__destroyerDeferredIndexGuard = true;
+		hostPatchCleanups.push(() => {
+			if (registry.indexHeaders === wrapped) registry.indexHeaders = original;
+			if (registry.__destroyerDeferredIndexGuard === true) delete registry.__destroyerDeferredIndexGuard;
+		});
+		logger?.info?.("deferred workspace membership index guard installed");
+		return true;
+	} catch (error) {
+		logger?.warn?.(`install deferred membership index guard failed: ${error.message}`);
+		return false;
+	}
+}
+
+/**
  * 把会话从其它工作区摘掉。
  *
  * 关键：登记表**不会**因为会话搬了目录就自动把它从旧工作区剔除——旧工作区记的
@@ -2947,7 +3022,6 @@ async function pinTrashWorkspaceLast(ctx, workspaceId, logger) {
 async function detachFromOtherWorkspaces(ctx, sessionId, keepWorkspaceId, logger) {
 	const registry = ctx.get?.("workspaceRegistry");
 	if (registry === undefined || registry === null || typeof registry.list !== "function") return 0;
-	let detached = 0;
 	let list;
 	try {
 		list = registry.list();
@@ -2955,28 +3029,48 @@ async function detachFromOtherWorkspaces(ctx, sessionId, keepWorkspaceId, logger
 		logger.warn(`detach ${sessionId}: list failed (${error.message})`);
 		return 0;
 	}
+	// 公开 detach 可能因旧实体快照静默 no-op；必须清理并回读原始表，不能留下两处登记。
+	const table = registry.table;
+	let rawEntries = [];
+	if (table !== undefined && table !== null) {
+		try {
+			rawEntries = typeof table.entries === "function"
+				? [...table.entries()]
+				: list.map((workspace) => [workspace.id, table.get?.(workspace.id)]);
+		} catch (error) {
+			logger.warn(`detach ${sessionId}: raw-table read failed (${error.message})`);
+		}
+	}
+	// 只碰确实登记了这个会话的工作区。原先无条件对每个工作区调用 detach/setTitle，
+	// 会把其他工作区里索引暂时失配的活跃会话一起剪掉，正是「移入回收站后别处也进未分组」的来源。
+	const affected = new Map();
 	for (const workspace of list) {
 		if (workspace.id === keepWorkspaceId) continue;
+		if (!workspaceHasSession(workspace, sessionId)) continue;
+		affected.set(workspace.id, workspace);
+	}
+	for (const [workspaceId, record] of rawEntries) {
+		if (workspaceId === keepWorkspaceId || record?.sessionIds?.includes(sessionId) !== true) continue;
+		if (affected.has(workspaceId)) continue;
+		const workspace = list.find((item) => item?.id === workspaceId);
+		if (workspace !== undefined) affected.set(workspaceId, workspace);
+	}
+	let detached = 0;
+	for (const workspace of affected.values()) {
 		if (typeof workspace.detachSession !== "function") continue;
 		try {
-			// 无条件调用：不在册时它是 no-op，而在册时 getter 可能因为路径索引过期看不见它。
 			await workspace.detachSession(sessionId);
 			detached += 1;
 		} catch (error) {
 			logger.warn(`detach ${sessionId} from ${workspace.id} failed: ${error.message}`);
 		}
 	}
-	// 公开 detach 可能因旧实体快照静默 no-op；必须清理并回读原始表，不能留下两处登记。
-	const table = registry.table;
 	if (table !== undefined && table !== null && typeof table.update === "function") {
 		try {
-			const entries = typeof table.entries === "function"
-				? [...table.entries()]
-				: list.map((workspace) => [workspace.id, table.get?.(workspace.id)]);
-			for (const [workspaceId, record] of entries) {
+			for (const [workspaceId, record] of rawEntries) {
 				if (workspaceId === keepWorkspaceId || record?.sessionIds?.includes(sessionId) !== true) continue;
 				await table.update(workspaceId, (current) => {
-					if (!Array.isArray(current?.sessionIds)) return current;
+					if (!Array.isArray(current?.sessionIds) || !current.sessionIds.includes(sessionId)) return current;
 					return { ...current, sessionIds: current.sessionIds.filter((id) => id !== sessionId), updatedAt: new Date().toISOString() };
 				});
 			}
@@ -2984,8 +3078,8 @@ async function detachFromOtherWorkspaces(ctx, sessionId, keepWorkspaceId, logger
 			logger.warn(`detach ${sessionId}: raw-table cleanup failed (${error.message})`);
 		}
 	}
-	for (const workspace of list) {
-		if (workspace.id === keepWorkspaceId || typeof workspace.setTitle !== "function") continue;
+	for (const workspace of affected.values()) {
+		if (typeof workspace.setTitle !== "function") continue;
 		try { await workspace.setTitle(workspace.title); } catch (error) { logger.warn(`detach ${sessionId}: refresh ${workspace.id} failed (${error.message})`); }
 	}
 	const remaining = [];
@@ -3237,6 +3331,7 @@ async function patchProjectionCacheCwd(sessionId, nextCwd, logger) {
  * 「登记 + 下次启动兑现」的稳妥路径，绝不会硬写出一个坏账本。
  */
 async function forceWorkspaceMembership(ctx, sessionId, workspaceId, logger) {
+	installDeferredMembershipIndexGuard(ctx, logger);
 	if (purgedSessionIds.has(sessionId)) return { ok: false, reason: "purged" };
 	const registry = ctx.get?.("workspaceRegistry");
 	if (registry === undefined || registry === null) return { ok: false, reason: "no-registry" };
@@ -3973,6 +4068,22 @@ async function placeSessionFirstInWorkspace(target, sessionId, logger) {
 		logger.warn(`move ${sessionId}: 工作区账本前插失败：${error.message}`);
 		return { ok: false, reason: error.message };
 	}
+}
+
+/** 按工作区 id 找到实体并执行普通会话前插；恢复流程也走与移动相同的账本顺序。 */
+async function placeSessionFirstInWorkspaceById(ctx, workspaceId, sessionId, logger) {
+	const registry = ctx.get?.("workspaceRegistry");
+	if (registry === undefined || registry === null || typeof registry.list !== "function") {
+		return { ok: false, reason: "no-registry" };
+	}
+	let target;
+	try {
+		target = registry.list().find((item) => item?.id === workspaceId);
+	} catch (error) {
+		return { ok: false, reason: error.message };
+	}
+	if (target === undefined) return { ok: false, reason: "no-workspace" };
+	return await placeSessionFirstInWorkspace(target, sessionId, logger);
 }
 
 async function reindexSession(ctx, dir, logger) {
@@ -5066,7 +5177,7 @@ function reliableOperationManifest(manifest, incomplete) {
 		!(Array.isArray(manifest.attachments?.failed) && manifest.attachments.failed.length > 0);
 }
 
-/** 手动备份只从同会话的可靠单独备份去重；不可靠半成品、全量快照和活动源都不是链接来源。 */
+/** 按操作备份只从同会话的可靠单独备份去重；不可靠半成品、全量快照和活动源都不是链接来源。 */
 async function latestReliableSessionBackup(sessionId) {
 	const root = backupRoot();
 	let entries;
@@ -5103,20 +5214,29 @@ async function hardlinkIdenticalBackupFiles(target, previous, logger) {
 		result.eligible += 1;
 		const destination = join(target, name);
 		const temporary = `${destination}.dsd-link-${process.pid}-${randomUUID()}`;
+		let originalMode;
 		try {
 			await link(join(previous, name), temporary);
 			if (await sha256File(temporary) !== hash) throw new Error("硬链接回读哈希不一致");
+			// Windows 的 rename 不能直接覆盖只读目标；只临时清掉目标副本的只读位，
+			// 链接成功后目标继承上一份快照的 inode（也就继承其属性）。
+			const destinationInfo = await stat(destination);
+			if ((destinationInfo.mode & 0o200) === 0) {
+				originalMode = destinationInfo.mode;
+				await chmod(destination, destinationInfo.mode | 0o200);
+			}
 			await renameWithTransientRetry(temporary, destination, { acceptLanded: true });
 			result.linked += 1;
 		} catch (error) {
 			result.failed += 1;
 			lastError = error;
 			await rm(temporary, { force: true }).catch(() => {});
+			if (originalMode !== undefined) await chmod(destination, originalMode).catch(() => {});
 		}
 	}
 	if (result.failed > 0) {
 		result.reason = lastError?.message ?? "hardlink-failed";
-		logger.warn(`手动备份有 ${result.failed} 个文件未能硬链接，已保留完整复制文件：${result.reason}`);
+		logger.warn(`备份有 ${result.failed} 个文件未能硬链接，已保留完整复制文件：${result.reason}`);
 	}
 	return result;
 }
@@ -5277,14 +5397,14 @@ async function backupSessionDirUnlocked(dir, meta, reason, logger, ctx) {
 		}
 		const attachments = await copySessionAttachments(dir, target, logger);
 		let hardlinks;
-		if (reason === "manual" && verified.ok && folderVerified && attachments.failed.length === 0) {
+		if (verified.ok && folderVerified && attachments.failed.length === 0) {
 			try {
 				const previous = await latestReliableSessionBackup(sessionId);
 				if (previous !== undefined) hardlinks = await hardlinkIdenticalBackupFiles(target, previous.path, logger);
 			} catch (error) {
 				// 去重只是空间优化；新副本已经真实复制，不能让链接能力或旧副本读取问题拖垮本次备份。
 				hardlinks = { strategy: "verified-previous-backup", eligible: 0, linked: 0, failed: 0, reason: error.message };
-				logger.warn(`手动备份硬链接去重已跳过，完整复制仍保留：${error.message}`);
+				logger.warn(`备份硬链接去重已跳过，完整复制仍保留：${error.message}`);
 			}
 		}
 		// 启用上限时排除 .incomplete 管理标记，保证“恰好等于上限”仍能备份。
@@ -5703,8 +5823,25 @@ async function writeSnapshotMarker(data) {
 }
 
 /**
- * 把 srcRoot 镜像到 dstRoot：文件优先从上一份快照硬链接（内容没变时），否则复制原文件。
- * 返回 { files, linked, copied, bytes }。
+ * 只有上一份可靠快照里的同路径副本与当前源文件 SHA-256 完全一致，才把它硬链接进新快照。
+ * 只 link(previous, destination)，绝不 link(source, destination)：历史副本和活动源必须保持独立，
+ * 否则活动日志、账本或用户文件改写时会把之前的快照一起改坏。
+ */
+async function linkPreviousIfSameContent(source, previous, destination, sourceInfo, previousInfo) {
+	if (!previousInfo.isFile() || previousInfo.size !== sourceInfo.size) return false;
+	// 来源与上一份副本意外落到同一个 inode 时，宁可复制断开共享，也不能把活动源带进快照。
+	if (previousInfo.dev === sourceInfo.dev && previousInfo.ino === sourceInfo.ino) return false;
+	const [sourceHash, previousHash] = await Promise.all([sha256File(source), sha256File(previous)]);
+	if (sourceHash !== previousHash) return false;
+	await unlink(destination).catch(() => {});
+	await link(previous, destination);
+	return true;
+}
+
+/**
+ * 把 srcRoot 镜像到 dstRoot：与上一份快照同路径副本内容完全一致才硬链接，否则复制当前源文件。
+ * 全部来源都适用；永远不会把活动源文件直接硬链接进来。
+ * 返回 { files, linkEligible, linked, copied, failed, bytes }。
  */
 async function mirrorTree(srcRoot, dstRoot, prevRoot, stats, linkable = true, exclude) {
 	let entries;
@@ -5731,14 +5868,12 @@ async function mirrorTree(srcRoot, dstRoot, prevRoot, stats, linkable = true, ex
 		} catch {
 			continue;
 		}
-		// 上一份快照里同一个文件、大小与时间都一样 → 内容没动过，直接硬链接过去。
+		// 上份快照里同一个文件先比大小，再逐文件比 SHA-256；完全相同才复用副本的 inode。
 		if (linkable && prevRoot !== undefined) {
 			const previous = join(prevRoot, entry.name);
 			try {
 				const prevInfo = await stat(previous);
-				if (prevInfo.size === info.size && Math.abs(prevInfo.mtimeMs - info.mtimeMs) < 1000) {
-					await unlink(dst).catch(() => {});
-					await link(previous, dst);
+				if (await linkPreviousIfSameContent(src, previous, dst, info, prevInfo)) {
 					stats.linked += 1;
 					stats.bytes += 0;
 					continue;
@@ -5859,6 +5994,7 @@ async function mirrorFilesOnly(srcRoot, dstRoot, prevRoot, stats, linkable = tru
 		const src = join(srcRoot, entry.name);
 		const dst = join(dstRoot, entry.name);
 		stats.files += 1;
+		if (linkable) stats.linkEligible += 1;
 		let info;
 		try {
 			info = await stat(src);
@@ -5866,11 +6002,10 @@ async function mirrorFilesOnly(srcRoot, dstRoot, prevRoot, stats, linkable = tru
 			continue;
 		}
 		if (linkable && prevRoot !== undefined) {
+			const previous = join(prevRoot, entry.name);
 			try {
-				const prevInfo = await stat(join(prevRoot, entry.name));
-				if (prevInfo.size === info.size && Math.abs(prevInfo.mtimeMs - info.mtimeMs) < 1000) {
-					await unlink(dst).catch(() => {});
-					await link(join(prevRoot, entry.name), dst);
+				const prevInfo = await stat(previous);
+				if (await linkPreviousIfSameContent(src, previous, dst, info, prevInfo)) {
 					stats.linked += 1;
 					continue;
 				}
@@ -6207,9 +6342,10 @@ async function performDailySnapshotUnlocked(ctx, logger, { force = false, dateKe
 		const dst = join(target, source.name);
 		const prev = previous === undefined ? undefined : join(previous, source.name);
 		const failedBefore = stats.failed;
-		// 会话、账本和插件可能原地改写，必须真实复制；只有内容寻址附件允许跨快照硬链接。
-		const linkable = canLink && source.name === "attachments";
-		if (source.filesOnly === true) await mirrorFilesOnly(source.path, dst, prev, stats, false);
+		// 所有来源都先做逐文件 SHA-256 比较；只有上一份快照的同路径副本与当前源内容完全一致才复用 inode。
+		// 活动源从不直接链接；会话日志、账本等改写时自然走复制。
+		const linkable = canLink;
+		if (source.filesOnly === true) await mirrorFilesOnly(source.path, dst, prev, stats, linkable);
 		else await mirrorTree(source.path, dst, prev, stats, linkable, source.exclude);
 		const result = await verifySnapshotSource(source, dst);
 		const { copied, expected, sourceIsDir } = result;
@@ -6718,6 +6854,7 @@ async function relocateIntoTrash(ctx, entry, ws, logger) {
 	// 挂上之后再摘旧工作区：反了就摘成孤儿。
 	await detachFromOtherWorkspaces(ctx, sessionId, ws.id, logger);
 	await reindexSession(ctx, dir, logger);
+	forgetDeferredWorkspace(sessionId);
 	return { ok: true, attached: true, forced, moved: movedNow };
 }
 
@@ -6983,6 +7120,7 @@ async function trashSessionUnlocked(ctx, sessionId, logger, { title, withChildre
 				// 文件等它被释放（或下次启动）后再搬。位置索引同步指过去，账本才不会自相矛盾。
 				const force = await forceWorkspaceMembership(ctx, id, ws.id, logger);
 				if (force.ok === true) {
+					rememberDeferredWorkspace(id, ws.path);
 					await detachFromOtherWorkspaces(ctx, id, ws.id, logger);
 					liveTrashed.push(id);
 					note(`trash ${id}: 会话开着，已先改账本（文件待搬）`);
@@ -7109,6 +7247,7 @@ async function restoreSessionUnlocked(ctx, sessionId, logger, { withChildren = t
 		}
 		// 摘掉回收站工作区（已挂回原工作区，保留那一个）。
 		await detachFromOtherWorkspaces(ctx, meta.sessionId, back.workspaceId, logger);
+		forgetDeferredWorkspace(meta.sessionId);
 		const retirement = await retireTrashSidecar(workingDir, meta.sessionId, logger);
 		if (!retirement.ok) {
 			// 文件已经回去，绝不能把它再当普通回收条目。有限次后台只补挂接与退休侧车；
@@ -7118,6 +7257,10 @@ async function restoreSessionUnlocked(ctx, sessionId, logger, { withChildren = t
 			continue;
 		}
 		await reindexSession(ctx, workingDir, logger);
+		const workspaceOrder = await placeSessionFirstInWorkspaceById(ctx, back.workspaceId, meta.sessionId, logger);
+		if (workspaceOrder.ok !== true) {
+			logger.warn(`restore ${meta.sessionId}: 工作区账本前插失败：${workspaceOrder.reason}`);
+		}
 		restored.push(meta.sessionId);
 		logger.info(`restored ${meta.sessionId} -> ${originalCwd}`);
 		pendingWork.delete(meta.sessionId);
@@ -7706,6 +7849,7 @@ async function moveSessionUnlocked(ctx, sessionId, workspaceId, logger) {
 			return { ok: false, code: "attach-failed", attached: false, message: "会话文件已在目标工作区，但目标名单没有显示它；未摘除原登记，请稍后重试" };
 		}
 		await detachFromOtherWorkspaces(ctx, sessionId, target.id, logger);
+		forgetDeferredWorkspace(sessionId);
 		const markerCleared = await settleMoveMarkerAfterMembership(located.dirs[0], sessionId, logger);
 		return { ok: true, sessionId, workspaceId, path: target.path, already: true, attached: true, markerCleared };
 	}
@@ -7738,6 +7882,7 @@ async function moveSessionUnlocked(ctx, sessionId, workspaceId, logger) {
 		if (!marked) return { ok: false, code: "marker-failed", marked: false, message: "写移动登记失败，没有改动任何文件" };
 		const force = await forceWorkspaceMembership(ctx, sessionId, target.id, logger);
 		if (force.ok === true) {
+			rememberDeferredWorkspace(sessionId, target.path);
 			await detachFromOtherWorkspaces(ctx, sessionId, target.id, logger);
 			const ledgerOrder = await placeSessionFirstInWorkspace(target, sessionId, logger);
 			note(`move ${sessionId} -> ${target.path}: 会话开着，已先改账本（文件待搬）`);
@@ -7778,6 +7923,7 @@ async function moveSessionUnlocked(ctx, sessionId, workspaceId, logger) {
 		await detachFromOtherWorkspaces(ctx, sessionId, target.id, logger);
 		const ledgerOrder = await placeSessionFirstInWorkspace(target, sessionId, logger);
 		const markerCleared = await settleMoveMarkerAfterMembership(result.dirs[0], sessionId, logger);
+		forgetDeferredWorkspace(sessionId);
 		logger.info(`moved ${sessionId} -> ${target.path}${forced ? " (forced)" : ""}`);
 		note(`move ${sessionId} -> ${target.path} ok`);
 		return { ok: true, sessionId, workspaceId, path: target.path, attached: true, forced, markerCleared, ledgerFirst: ledgerOrder.ok, needsRestart: false, backupPolicySkips };
@@ -7792,6 +7938,7 @@ async function moveSessionUnlocked(ctx, sessionId, workspaceId, logger) {
 		return { ok: false, code: "attach-failed", message: `宿主没认到新位置，且回滚失败：${back.message}` };
 	}
 	await attachBackToOriginalWorkspace(ctx, { sessionId, workspaceId: slot.workspaceId, workspacePath: slot.workspacePath, originalCwd }, logger);
+	forgetDeferredWorkspace(sessionId);
 	// 文件已放回原处；只有延迟登记也发布并回读成功，才能报告操作已接受。
 	const markerDir = back.dirs[0] ?? located.dirs[0];
 	const marked = await writeMoveMarker(markerDir, {
@@ -7967,6 +8114,7 @@ export function apply(ctx, config = {}) {
 
 	// 工作区删除守卫：registry 可能还没就绪，这里先试一次，ensureTrashWorkspace 里会再补装。
 	installWorkspaceDeleteGuard(ctx, logger);
+	installDeferredMembershipIndexGuard(ctx, logger);
 	// 持久会话列表也尽早装守卫：删除进行中发生的查询，返回前同样会按最新墓碑过滤。
 	installPurgeQueryGuard(ctx, logger);
 

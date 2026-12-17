@@ -179,7 +179,23 @@ export class WorkspacePurgeBookkeeping {
 		} catch (error) {
 			result.failures.push(`list:${error.message}`);
 		}
+		let rawEntries = [];
+		try {
+			rawEntries = this.#rawEntries(registry);
+		} catch (error) {
+			result.failures.push(`raw-read:${error.message}`);
+		}
+		// 只刷新确实记着这个会话的工作区；无关工作区的 setTitle 会让宿主按
+		// 当前 sessionPaths 重剪成员，可能把那里活跃的延迟搬移会话误剪进「未分组」。
+		const affectedIds = new Set();
 		for (const workspace of workspaces) {
+			if (Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(sessionId)) affectedIds.add(workspace.id);
+		}
+		for (const [workspaceId, record] of rawEntries) {
+			if (record?.sessionIds?.includes(sessionId) === true) affectedIds.add(workspaceId);
+		}
+		for (const workspace of workspaces) {
+			if (!affectedIds.has(workspace.id)) continue;
 			const step = { step: "detachSession", workspaceId: workspace.id };
 			try {
 				if (typeof workspace.detachSession === "function") await workspace.detachSession(sessionId);
@@ -209,6 +225,7 @@ export class WorkspacePurgeBookkeeping {
 		}
 
 		for (const workspace of workspaces) {
+			if (!affectedIds.has(workspace.id)) continue;
 			if (typeof workspace.setTitle !== "function") continue;
 			try {
 				await workspace.setTitle(workspace.title);

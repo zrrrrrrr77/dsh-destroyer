@@ -19,7 +19,7 @@ This one moves the session into a workspace folder you can see, restore from, an
 | What | How |
 | --- | --- |
 | 🗑️ Move to the recycle bin | Session row `⋯` → **Move to the recycle bin**. One click, no confirm dialog, no success popup — only a failure explains itself |
-| ♻️ Real recycle-bin workspace | A `Recycle bin` folder at the bottom of the sidebar; restoring verifies that the session is visible in its original workspace before clearing its trash marker, then opens that restored session directly. If DSH has not refreshed its index, the marker is retained for a safe restart retry |
+| ♻️ Real recycle-bin workspace | A `Recycle bin` folder at the bottom of the sidebar; restoring verifies that the session is visible in its original workspace before clearing its trash marker, places it first in the ordinary session section like a move, then opens it directly. If DSH has not refreshed its index, the marker is retained for a safe restart retry |
 | ⏳ 7-day auto purge | At startup, expired entries are deleted: logs, attachments, screenshots, ignored-turn backups, and the session's folder inside the workspace |
 | 💥 Delete permanently | Double confirm; the session's **individual backups are deleted, while full snapshots are untouched**. After close, directory deletion and ledger verification all commit, the host broadcasts `api-session/removed` so the row disappears immediately instead of lingering under Ungrouped until restart |
 | 📝 Ignore / restore this turn | The supplied crossed-out eye means **Ignore**; the open eye means **Restore**. Restoring automatically closes the session, reverses the placeholder offline with a byte-for-byte backup, officially reopens the Agent, and refreshes the client binding — no manual close |
@@ -35,10 +35,29 @@ This one moves the session into a workspace folder you can see, restore from, an
 
 ![Recycle bin and image repair](03.png)
 
+### v1.6.53 fix Ungrouped recurrence after startup reconciliation, darker-gray hero mask
+
+- **Startup deferred-membership fix**: when startup reconciliation attached an active trashed Session whose file/header was still in its old directory, it forced the recycle-bin membership but did not remember the destination as a deferred workspace path. The next Host session-header rebuild restored the old `sessionPaths` entry and the following Workspace refresh pruned the membership again into Ungrouped. The reconciler now records that deferred membership before its first reindex, matching the active-trash path at runtime.
+- **Hero mask**: the four session-title covers in `01.png` now use a solid dark-gray `#3F4045` block — not pure black, and visibly lighter than the row background — so it is clear that a session title was present but is redacted. The dimensions stay 1416×1052; other pixels are unchanged.
+- **Tests**: extended `tests/test-workspace-membership.mjs` with a startup-reconciliation case (active trashed Session still in its old directory + Host header reindex). All 17 runnable `tests/test-*.mjs` scripts pass, with syntax checks for runtime modules. Host changes require fully quitting and restarting DSH.
+
+### v1.6.52 content-verified hardlinks for all backups, uniform hero mask color
+
+- **Full-snapshot hardlinks expanded**: session logs, per-session folders, plugins, profile, and registry now share storage across snapshots just like attachments. Each file is compared by size and SHA-256 against the same relative path in the previous reliable snapshot; only an exact content match is hardlinked from that previous snapshot, otherwise the current source is copied. Live sources are never hardlinked; writing a log or changing a source leaves older snapshots unchanged. Filesystems without hardlink support fall back to copying.
+- **Operation-backup reuse**: automatic trash/move/restore backups and manual backups now also hardlink identical payload files (same relative path and SHA-256) from the previous reliable backup of the same session; management files such as `manifest.json` and `.incomplete` are excluded. Read-only destination copies are replaced safely on Windows too.
+- **Hero mask**: all four session-title cover rectangles in `01.png` now use solid `#1B1B1C`, the background color of the recycle-bin screenshot. The dimensions stay 1416×1052; other screenshot content and the illustration are unchanged.
+- **Tests**: added `tests/test-backup-hardlink.mjs`, covering reuse with different mtimes, no false link for same-size/same-mtime different content, live-source mutation isolation, registry top-level JSON, operation backups, and read-only target replacement. All 17 runnable `tests/test-*.mjs` scripts pass, with syntax checks for runtime modules. Host changes require fully quitting and restarting DSH.
+
+### v1.6.51 fix sessions falling into Ungrouped after trash/move, and restore placement
+
+- **Ungrouped fix**: trash, move, restore, and permanent-delete bookkeeping now detach/refresh only the Workspace accounts that actually list the affected Session instead of calling detach/refresh on every Workspace. While an active Session has its ledger membership updated before its files can be moved, the plugin now retains that deferred workspace path across a Host session-header rebuild, so the next Workspace refresh cannot prune it into Ungrouped.
+- **Restore placement**: a successfully restored Session is now placed first in the destination Workspace's ordinary section using the same path as a normal move (existing pins stay above it): the Host workspace ledger is fronted, and the client fronts the Workspace and flat-view orders and reads them back. A placement failure explains why without rolling back the restore. Deferred restores retried to completion also front the ledger.
+- **Tests**: added `tests/test-workspace-membership.mjs` and `tests/test-restore-order.mjs`; v1.6.51 shipped 16 runnable `tests/test-*.mjs` scripts, all passing, along with syntax checks for the runtime modules. These Host changes require fully quitting and restarting DSH before acceptance.
+
 ### v1.6.50 trim excess white margin from hero image 01
 
 - **Hero crop**: `01.png` is cropped from 1714×1766 to 1416×1052. The actual content bounds are (145,385–1513,1389), with 24px of white padding kept on every side. Screenshots and illustration are not scaled, repainted, or otherwise changed; `02.png`, `03.png`, and icons are untouched.
-- **Tests**: runtime code is unchanged; the current 14 runnable `tests/test-*.mjs` scripts all pass, and 10 runtime modules pass syntax checks. This release changes only the hero image and matching documentation.
+- **Tests**: runtime code is unchanged; v1.6.50 shipped 14 runnable `tests/test-*.mjs` scripts, all passing, and 10 runtime modules passed syntax checks. This release changes only the hero image and matching documentation.
 
 ### v1.6.49 delete guard aligned with live Session list, modal overflow protection
 
@@ -434,7 +453,7 @@ Uninstall: `dsh plugin --profile <profile> remove dsh-destroyer`, restart DSH.
 
 ## Tests
 
-The repository currently ships 14 runnable scripts under `tests/test-*.mjs`; they use temporary directories and do not touch real sessions. Run them with Node >=22.15. Historical changelog counts above describe the internal development regression workspace, not a claim that every one of those scripts is present in this repository.
+The repository currently ships 17 runnable scripts under `tests/test-*.mjs`; they use temporary directories and do not touch real sessions. Run them with Node >=22.15. Historical changelog counts above describe the internal development regression workspace, not a claim that every one of those scripts is present in this repository.
 
 ## License
 

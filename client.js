@@ -121,6 +121,7 @@
 		"restore.success": "Restored to “{destination}”.",
 		"restore.opened": "Opened the restored session for you.",
 		"restore.manualOpen": "Open the restored session from this workspace in the sidebar.",
+		"restore.note.unconfirmed": "The session was restored, but I could not confirm that it appears first in the destination workspace's regular session area: {reason}",
 		"purge.failed": "Permanent deletion failed",
 		"purge.folder.reasonFallback": "the separate session folder could not be removed",
 		"purge.folder.note": "The session was permanently deleted, but its separate session folder could not be removed: {reasons}. Session data was deleted successfully; the remaining folder will not be treated as cleaned up.",
@@ -134,10 +135,10 @@
 		"backup.failed": "Backup failed: {message}",
 		"backup.policySkip": "Under your per-session size limit, {count} session(s) exceeded the limit{limit}, so no per-operation backup was made. The operation continued; daily full snapshots are unaffected.",
 		"backup.policySkip.limit": " (limit {bytes})",
-		"backup.mode.hardlink": "Attachment hardlink deduplication: each snapshot is complete; only content-addressed attachments may be shared across snapshots",
+		"backup.mode.hardlink": "Content-verified hardlink deduplication: each snapshot stays complete; a file shares storage only when its SHA-256 matches the corresponding file in an earlier snapshot",
 		"backup.mode.fullCopy": "Full copy (this drive does not support hard links; each snapshot is a complete copy)",
 		"backup.mode.unknown": "Unknown",
-		"backup.health.sizeExplanation.hardlink": "Logical size is calculated from complete directory trees; only content-addressed attachments may be hardlinked across snapshots, so actual additional disk usage is usually smaller.",
+		"backup.health.sizeExplanation.hardlink": "Logical size is calculated from complete directory trees; content-identical files may be hardlinked across snapshots, so actual disk usage is lower.",
 		"backup.health.sizeExplanation.copy": "This shows logical data size, not a measurement of physical disk usage.",
 		"backup.health.titleLine": "Today's full backup completed and passed verification:",
 		"backup.health.latest": "· This full backup's logical size: {bytes}",
@@ -219,6 +220,7 @@
 		"restore.success": "已恢复到「{destination}」。",
 		"restore.opened": "已为你打开恢复的会话。",
 		"restore.manualOpen": "请在左侧这个工作区里打开恢复的会话。",
+		"restore.note.unconfirmed": "会话已恢复，但未能确认排在目标工作区普通会话区最上方：{reason}",
 		"purge.failed": "永久删除失败",
 		"purge.folder.reasonFallback": "独立文件夹未能删除",
 		"purge.folder.note": "会话已永久删除，但独立文件夹未删除：{reasons}。会话数据删除已成功，未删文件夹不会被误当成已清理。",
@@ -232,10 +234,10 @@
 		"backup.failed": "备份失败：{message}",
 		"backup.policySkip": "按你的备份上限设置，本次有 {count} 个会话超限{limit}，未生成按操作备份；操作已继续，每日全量备份不受影响。",
 		"backup.policySkip.limit": "（上限 {bytes}）",
-		"backup.mode.hardlink": "附件硬链接去重：每份都是完整快照，仅内容寻址附件可跨快照共享",
+		"backup.mode.hardlink": "内容校验后硬链接去重：每份仍是完整快照；只有 SHA-256 与上一份快照同路径副本完全一致的文件才共享存储",
 		"backup.mode.fullCopy": "全量复制（这块盘不支持硬链接，每份都是完整副本）",
 		"backup.mode.unknown": "未知",
-		"backup.health.sizeExplanation.hardlink": "逻辑数据量按完整目录树计算；仅内容寻址附件可能跨快照硬链接，实际新增磁盘占用通常更小。",
+		"backup.health.sizeExplanation.hardlink": "逻辑数据量按完整目录树计算；内容相同的文件可能跨快照硬链接，实际占盘会更小。",
 		"backup.health.sizeExplanation.copy": "这里展示逻辑数据量，不是对磁盘物理占用量的测量。",
 		"backup.health.titleLine": "今天的全量备份已完成并通过校验：",
 		"backup.health.latest": "· 本次全量备份逻辑数据量 {bytes}",
@@ -1251,7 +1253,7 @@
 		return failure;
 	}
 
-	function movePlacementNote(placement) {
+	function placementFailureKey(placement) {
 		var known = {
 			"membership-timeout": true,
 			"view-unavailable": true,
@@ -1262,8 +1264,20 @@
 			"order-not-confirmed": true,
 			"target-only": true,
 		};
-		var key = Object.prototype.hasOwnProperty.call(known, placement) ? placement : "unknown";
-		return uiT("move.note.unconfirmed", { reason: uiT("move.note.reason." + key) });
+		return Object.prototype.hasOwnProperty.call(known, placement) ? placement : "unknown";
+	}
+
+	function placementFailureNote(messageKey, placement) {
+		var key = placementFailureKey(placement);
+		return uiT(messageKey, { reason: uiT("move.note.reason." + key) });
+	}
+
+	function movePlacementNote(placement) {
+		return placementFailureNote("move.note.unconfirmed", placement);
+	}
+
+	function restorePlacementNote(placement) {
+		return placementFailureNote("restore.note.unconfirmed", placement);
 	}
 	// #endregion
 
@@ -1668,6 +1682,11 @@
 			return;
 		}
 		var destination = result.workspaceTitle || result.workspacePath || uiT("common.originalWorkspace");
+		var placementNote = "";
+		if (result.needsRestart !== true && typeof result.workspaceId === "string" && result.workspaceId !== "") {
+			var placement = await placeMovedSessionFirst(result.sessionId, result.workspaceId);
+			if (placement !== true && placement !== "existing-pin") placementNote = restorePlacementNote(placement);
+		}
 		var opened = false;
 		if (result.needsRestart !== true) opened = await openRestoredSession(result.sessionId);
 		var note;
@@ -1677,6 +1696,7 @@
 			note = uiJoinSentences([
 				uiT("restore.success", { destination: destination }),
 				opened ? uiT("restore.opened") : uiT("restore.manualOpen"),
+				placementNote,
 			]);
 		}
 		setRequest({
@@ -2641,6 +2661,8 @@
 					createH: createLocalizedH,
 					movePageWindow: movePageWindow,
 					translate: uiT,
+					restoreFromTrash: restoreFromTrash,
+					setClientContext: function (ctx) { clientCtx = ctx; },
 				};
 			}
 			return plugin;
