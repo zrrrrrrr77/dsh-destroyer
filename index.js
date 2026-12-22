@@ -8068,10 +8068,15 @@ function disposeHostPatchCleanups(logger) {
 	}
 }
 
-/** 把路由注册绑定到当前插件 fiber；插件卸载/HMR 时必须真的把路由摘掉。 */
+/**
+ * 把路由注册绑定到当前插件 fiber；插件卸载/HMR 时必须真的把路由摘掉。
+ * 每条路由显式要求 DSH WebServer 的认证路由准入：未认证请求由宿主按 auth 拒绝；
+ * 不依赖旧版宿主忽略 auth 字段的默认行为。engines.dsh 下界同步收紧为 0.2.3。
+ */
 function registerHostRoute(ctx, route) {
+	const authenticated = { ...route, auth: "required" };
 	return ctx.effect(
-		() => ctx.webServer.register(route),
+		() => ctx.webServer.register(authenticated),
 		`dsh-destroyer: ${route.kind} ${route.path}`,
 	);
 }

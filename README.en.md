@@ -35,6 +35,13 @@ This one moves the session into a workspace folder you can see, restore from, an
 
 ![Recycle bin and image repair](03.png)
 
+### v1.6.54 explicit DSH route admission on every HTTP route
+
+- `registerHostRoute()` now sets `auth: "required"` explicitly on every `/api/destroyer/*` route, so DSH WebServer's host admission rejects unauthenticated requests instead of relying on the host default.
+- The lower `engines.dsh` bound moves from `0.2.2-rc.2` to `>=0.2.3`, with `<0.4.0-0` unchanged. DSH 0.2.2 ignores the `auth` field, so compatibility with it is no longer claimed.
+- `tests/test-route-lifecycle.mjs` now asserts that every registered route declares `auth: "required"`; all 17 runnable `tests/test-*.mjs` scripts pass.
+- Fully quit and restart DSH to load the change. After publishing 1.6.54, the plugin-catalog disclosure about missing DSH route admission can be removed.
+
 ### v1.6.53 fix Ungrouped recurrence after startup reconciliation, darker-gray hero mask
 
 - **Startup deferred-membership fix**: when startup reconciliation attached an active trashed Session whose file/header was still in its old directory, it forced the recycle-bin membership but did not remember the destination as a deferred workspace path. The next Host session-header rebuild restored the old `sessionPaths` entry and the following Workspace refresh pruned the membership again into Ungrouped. The reconciler now records that deferred membership before its first reindex, matching the active-trash path at runtime.
@@ -427,13 +434,10 @@ Uninstall: `dsh plugin --profile <profile> remove dsh-destroyer`, restart DSH.
 
 ## Compatibility
 
-- Compatibility target: **DSH 0.3.0-rc.2, Windows 10/11, DSH's bundled Node 24**. The application was restarted on
-  rc.2; the runtime reports 0.3.0-rc.2 and all four session-menu entries, the ignore button, and the
-  confirmation/health overlay slots are active. The v1.6.49 Session-list alignment for the delete guard, modal overflow protection, and earlier
-  client localization and plugin metadata require a full DSH restart and page refresh before final visual acceptance. v1.6.50 only crops hero image 01 and changes no runtime code. DSH 0.2.2-rc.2 and later are the historical
-  compatibility line; this release did not re-run a real-UI acceptance on every older version.
-- Manifest: `engines.dsh >=0.2.2-rc.2 <0.4.0-0`, `engines.node >=22.15.0`, `os: win32`. The lower bound is
-  `0.2.2-rc.2` because DSH WebServer starts requiring route authentication there and this plugin never disables it.
+- Compatibility target: **DSH 0.3.0-rc.4, Windows 10/11, DSH's bundled Node 24**. The installed runtime reports 0.3.0-rc.4;
+  v1.6.54's route-admission fix is validated by the route lifecycle test and an unauthenticated request returning 401. Earlier UI acceptance records, including those for 0.3.0-rc.2, belong to those versions; this release did not repeat a full UI acceptance across older versions.
+- Manifest: `engines.dsh >=0.2.3 <0.4.0-0`, `engines.node >=22.15.0`, `os: win32`. The lower bound is
+  `0.2.3`: every route explicitly declares `auth: "required"`, and earlier DSH releases ignore that declaration.
 - Standalone `restore.mjs` needs Node >=22.15 for the zstd frame API. DSH Desktop already ships Node 24.
   The restore script depends on `session-folders.js` in the same directory; the plugin writes both files
   into each backup root.

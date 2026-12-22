@@ -49,6 +49,9 @@ try {
   const ctx = createContext();
   host.apply(ctx);
   assert.ok(routes.size > 0, "first mount must register routes");
+  for (const route of routes.values()) {
+    assert.equal(route.auth, "required", `route ${route.path} must explicitly require DSH route admission`);
+  }
 
   // 同一进程里第二次装配应被跳过，不能抛重复路由。
   host.apply(createContext());

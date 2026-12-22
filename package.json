@@ -1,6 +1,6 @@
 {
     "name": "dsh-destroyer",
-    "version": "1.6.53",
+    "version": "1.6.54",
     "description": "Windows session manager for DeepSeek Harness: real recycle-bin workspace, cross-workspace moves, verified backups, broken-image repair, and reversible turn ignoring.",
     "type": "module",
     "main": "./index.js",
@@ -52,7 +52,7 @@
         "win32"
     ],
     "engines": {
-        "dsh": ">=0.2.2-rc.2 <0.4.0-0",
+        "dsh": ">=0.2.3 <0.4.0-0",
         "node": ">=22.15.0"
     },
     "author": "zrrrrrrr77",
